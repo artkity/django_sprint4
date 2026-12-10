@@ -1,300 +1,371 @@
-import datetime
-import random
 from http import HTTPStatus
-from typing import Tuple, Any, Type, List, Union
 
-import django.test.client
+from django.db.utils import IntegrityError
 import pytest
-import pytz
-from django.db.models import TextField, DateTimeField, ForeignKey, Model
-from django.forms import BaseForm
-from django.utils import timezone
 
-from adapters.post import PostModelAdapter
-from conftest import _TestModelAttrs, KeyVal, get_a_post_get_response_safely
-from fixtures.types import CommentModelAdapterT
-from form.base_form_tester import (
-    FormValidationException, AuthorisedSubmitTester)
-from form.comment.create_form_tester import CreateCommentFormTester
-from form.comment.delete_tester import DeleteCommentTester
-from form.comment.edit_form_tester import EditCommentFormTester
-from form.comment.find_urls import find_edit_and_delete_urls
-from test_content import ProfilePostContentTester, profile_content_tester
-from test_edit import _test_edit
-
-
-@pytest.mark.usefixtures("CommentModel", "CommentModelAdapter")
-@pytest.mark.parametrize(
-    ("field", "type", "params", "field_error", "type_error",
-     "param_error", "value_error"),
-    [
-        ("post", ForeignKey, {}, None, None, None, None),
-        ("author", ForeignKey, {}, None, None, None, None),
-        ("text", TextField, {}, None, None, None, None),
-        ("created_at", DateTimeField, {"auto_now_add": True},
-         None, None, None, None),
-    ],
-    ids=["`post` field", "`author` field",
-         "`text` field", "`created_at` field"]
-)
-class TestCommentModelAttrs(_TestModelAttrs):
-    @pytest.fixture(autouse=True)
-    def _set_model(self, CommentModel, CommentModelAdapter):
-        self._model = CommentModelAdapter(CommentModel)
-
-    @property
-    def model(self):
-        return self._model
+from posts.models import Comment
 
 
 @pytest.mark.django_db(transaction=True)
-def test_comment_created_at(comment, CommentModelAdapter):
-    now = timezone.now()
-    now_utc = now.astimezone(pytz.UTC).replace(tzinfo=None)
-    assert abs(
-        comment.created_at.replace(tzinfo=None) - now_utc
-    ) < datetime.timedelta(seconds=1), (
-        "Убедитесь, что при создании комментария ему присваиваются текущие"
-        " дата и время."
+class TestCommentAPI:
+
+    TEXT_FOR_COMMENT = 'Новый комментарий'
+    comments_url = '/api/v1/posts/{post_id}/comments/'
+    comment_detail_url = (
+        '/api/v1/posts/{post_id}/comments/{comment_id}/'
     )
 
-
-def create_comment_creation_forms(
-        creation_tester: CreateCommentFormTester,
-        Form: Type[BaseForm],
-        CommentModel: Type[Model],
-        CommentModelAdapter: CommentModelAdapterT,
-        return_single_form: bool = False,
-) -> Union[BaseForm, List[BaseForm]]:
-    item_ix_start: int = random.randint(1000000, 2000000)
-    item_ix_cnt: int = 5
-    rand_range = list(range(item_ix_start, item_ix_start + item_ix_cnt))
-    forms_data = []
-    for i in rand_range:
-        forms_data.append({"text": f"Test create comment {i} text"})
-
-    forms_to_create = creation_tester.init_create_item_forms(
-        Form,
-        Model=CommentModel,
-        ModelAdapter=CommentModelAdapter,
-        forms_unadapted_data=forms_data,
-    )
-
-    try:
-        creation_tester.test_unlogged_cannot_create(
-            form=forms_to_create[0], qs=CommentModel.objects.all()
-        )
-    except FormValidationException as e:
-        raise AssertionError(
-            "Убедитесь, что для валидации"
-            f" {creation_tester.of_which_form} достаточно заполнить следующие"
-            f" поля: {list(forms_to_create[0].data.keys())}. При валидации"
-            f" формы возникли следующие ошибки: {e}"
-        )
-
-    if return_single_form:
-        return forms_to_create[0]
-    else:
-        return forms_to_create
-
-
-@pytest.mark.django_db(transaction=True)
-def test_comment(
-        user_client: django.test.Client,
-        another_user_client: django.test.Client,
-        unlogged_client: django.test.Client,
-        post_with_published_location: Any,
-        another_user: Model,
-        post_comment_context_form_item: Tuple[str, BaseForm],
-        CommentModel: Type[Model],
-        CommentModelAdapter: CommentModelAdapterT,
-        profile_content_tester: ProfilePostContentTester
-):
-    post_with_published_location.author = another_user
-    post_with_published_location.save()
-    _, ctx_form = post_comment_context_form_item
-    a_post_get_response = get_a_post_get_response_safely(
-        user_client, post_with_published_location.id
-    )
-
-    # create comments
-    creation_tester = CreateCommentFormTester(
-        a_post_get_response,
-        CommentModel,
-        user_client,
-        another_user_client,
-        unlogged_client,
-        item_adapter=None,
-        ModelAdapter=CommentModelAdapter,
-    )
-
-    Form: Type[BaseForm] = type(ctx_form)
-    forms_to_create = create_comment_creation_forms(
-        creation_tester, Form, CommentModel, CommentModelAdapter)
-
-    response_on_created, created_items = creation_tester.test_create_several(
-        forms_to_create[1:], qs=CommentModel.objects.all()
-    )
-    content = response_on_created.content.decode(encoding="utf8")
-    creation_tester.test_creation_response(content, created_items)
-
-    comment_count_repr = f"({len(created_items)})"
-
-    index_content = user_client.get("/").content.decode("utf-8")
-    if comment_count_repr not in index_content:
-        raise AssertionError(
-            "Убедитесь, что на главной странице под постами отображается"
-            " количество комментариев. Число комментариев должно быть указано"
-            " в круглых скобках."
-        )
-
-    # check comment count on profile page
-    comment_adapter = CommentModelAdapter(created_items[0])
-    comment_post_adapter = PostModelAdapter(comment_adapter.post)
-    author_profile_url = f'/profile/{comment_post_adapter.author.username}/'
-    profile_content = (
-        profile_content_tester.user_client_testget(
-            url=author_profile_url).content.decode("utf-8"))
-    if comment_count_repr not in profile_content:
-        raise AssertionError(
-            "Убедитесь, что на странице пользователя под постами отображается"
-            " количество комментариев. Число комментариев должно быть указано"
-            " в круглых скобках."
-        )
-
-    created_item_adapters = [CommentModelAdapter(i) for i in created_items]
-
-    # edit comments
-    post_url = f"/posts/{post_with_published_location.id}/"
-    edit_url, del_url = find_edit_and_delete_urls(
-        created_item_adapters,
-        response_on_created,
-        urls_start_with=KeyVal(
-            key=post_url.replace(
-                f"/{post_with_published_location.id}/", "/<post_id>/"
-            ),
-            val=post_url,
-        ),
-        user_client=user_client,
-    )
-
-    item_to_edit = created_items[0]
-    item_to_edit_adapter = CommentModelAdapter(item_to_edit)
-    old_prop_value = item_to_edit_adapter.displayed_field_name_or_value
-    update_props = {
-        item_to_edit_adapter.item_cls_adapter.displayed_field_name_or_value: (
-            f"{old_prop_value} edited"
-        )
-    }
-    delete_url_addr = del_url.key
-
-    _test_edit(
-        edit_url,
-        CommentModelAdapter,
-        item_to_edit,
-        EditFormTester=EditCommentFormTester,
-        user_client=user_client,
-        another_user_client=another_user_client,
-        unlogged_client=unlogged_client,
-        **update_props,
-    )
-
-    item_to_delete_adapter = item_to_edit_adapter
-    DeleteCommentTester(
-        item_to_delete_adapter.item_cls,
-        user_client,
-        another_user_client,
-        unlogged_client,
-        item_adapter=item_to_delete_adapter,
-    ).test_delete_item(
-        qs=item_to_delete_adapter.item_cls.objects.all(),
-        delete_url_addr=delete_url_addr,
-    )
-
-    status_404_on_edit_deleted_comment_err_msg = (
-        "Убедитесь, что при обращении к странице редактирования"
-        " несуществующего комментария возвращается статус 404."
-    )
-    try:
-        response = user_client.get(edit_url[0])
-    except CommentModel.DoesNotExist:
-        raise AssertionError(
-            status_404_on_edit_deleted_comment_err_msg
-        )
-    assert response.status_code == HTTPStatus.NOT_FOUND, (
-        status_404_on_edit_deleted_comment_err_msg)
-
-    def _test_delete_unexisting_comment(err_msg):
-        try:
-            response = user_client.get(delete_url_addr)
-        except CommentModel.DoesNotExist:
-            raise AssertionError(
-                err_msg
+    def check_comment_data(self,
+                           response_data,
+                           request_method_and_url,
+                           db_comment=None):
+        expected_fields = ('id', 'text', 'author', 'post', 'created')
+        for field in expected_fields:
+            assert field in response_data, (
+                'Проверьте, что для авторизованного пользователя при '
+                f'{request_method_and_url} ответ содержит поле '
+                f'комментария `{field}`.'
             )
-        assert response.status_code == HTTPStatus.NOT_FOUND, err_msg
+        if db_comment:
+            assert response_data['author'] == db_comment.author.username, (
+                'Проверьте, что для авторизованного пользователя при '
+                f'{request_method_and_url} ответ содержит поле '
+                'комментария `author`, и в этом поле указан `username` автора '
+                'комментария.'
+            )
+            assert response_data['id'] == db_comment.id, (
+                'Проверьте, что для авторизованного пользователя при '
+                f'{request_method_and_url} ответ содержит корректный '
+                '`id` комментария.'
+            )
 
-    _test_delete_unexisting_comment(
-        "Убедитесь, что при обращении к странице удаления несуществующего"
-        " комментария возвращается статус 404."
-    )
+    def test_comments_not_authenticated(self, client, post):
+        response = client.get(
+            self.comments_url.format(post_id=post.id)
+        )
+        assert response.status_code == HTTPStatus.OK, (
+            'Проверьте, что GET-запрос неавторизованного пользователя к '
+            f'`{self.comments_url}` возвращает ответ со статусом 200.'
+        )
 
-    item_to_edit_adapter.post.delete()
-    item_to_edit_adapter.post.save()
+    def test_comment_single_not_authenticated(self, client, post,
+                                              comment_1_post):
+        response = client.get(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            )
+        )
+        assert response.status_code == HTTPStatus.OK, (
+            'Проверьте, что GET-запрос неавторизованного пользователя к '
+            f'`{self.comment_detail_url}` возвращает ответ со статусом 200.'
+        )
 
-    _test_delete_unexisting_comment(
-        "Убедитесь, что при обращении к странице удаления комментария "
-        "несуществующего поста возвращается статус 404."
-    )
+    def test_comments_not_found(self, user_client, post):
+        response = user_client.get(
+            self.comments_url.format(post_id=post.id)
+        )
+        assert response.status_code != HTTPStatus.NOT_FOUND, (
+            f'Эндпоинт `{self.comments_url}` не найден, проверьте настройки в '
+            '*urls.py*.'
+        )
 
+    def test_comments_id_available(self, user_client, post, comment_1_post):
+        response = user_client.get(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            )
+        )
+        assert response.status_code != HTTPStatus.NOT_FOUND, (
+            f'Эндпоинт `{self.comment_detail_url}` не найден, проверьте '
+            'настройки в *urls.py*.'
+        )
 
-@pytest.mark.django_db(transaction=True)
-def test_404_on_comment_deleted_post(
-        user_client: django.test.Client,
-        another_user_client: django.test.Client,
-        unlogged_client: django.test.Client,
-        post_with_published_location: Any,
-        another_user: Model,
-        post_comment_context_form_item: Tuple[str, BaseForm],
-        CommentModel: Type[Model],
-        CommentModelAdapter: CommentModelAdapterT,
-):
-    post_with_published_location.author = another_user
-    post_with_published_location.save()
-    _, ctx_form = post_comment_context_form_item
-    a_post_get_response = get_a_post_get_response_safely(
-        user_client, post_with_published_location.id
-    )
-    creation_tester = CreateCommentFormTester(
-        a_post_get_response,
-        CommentModel,
-        user_client,
-        another_user_client,
-        unlogged_client,
-        item_adapter=None,
-        ModelAdapter=CommentModelAdapter,
-    )
+    def test_comments_get(self, user_client, post, comment_1_post,
+                          comment_2_post, comment_1_another_post):
+        response = user_client.get(
+            self.comments_url.format(post_id=post.id)
+        )
+        assert response.status_code == HTTPStatus.OK, (
+            'Проверьте, что при GET-запросе авторизованного пользователя к '
+            f'`{self.comments_url}` возвращается ответ со статусом 200.'
+        )
+        test_data = response.json()
+        assert isinstance(test_data, list), (
+            'Проверьте, что при GET-запросе авторизованного пользователя к '
+            f'`{self.comments_url}` данные возвращаются в виде списка.'
+        )
+        assert len(test_data) == Comment.objects.filter(post=post).count(), (
+            'Проверьте, что при GET-запросе авторизованного пользователя к '
+            f'`{self.comments_url}` возвращаются данные о комментариях '
+            'только к конкретному посту.'
+        )
 
-    Form: Type[BaseForm] = type(ctx_form)
-    form_to_create = create_comment_creation_forms(
-        creation_tester, Form, CommentModel, CommentModelAdapter,
-        return_single_form=True
-    )
+        comment = Comment.objects.filter(post=post).first()
+        test_comment = test_data[0]
+        self.check_comment_data(
+            test_comment,
+            f'GET-запросе к `{self.comments_url}`',
+            db_comment=comment
+        )
 
-    post_with_published_location.delete()
-    post_with_published_location.save()
-    creation_tester.test_create_item(
-        form=form_to_create,
-        qs=CommentModel.objects.all(),
-        submitter=AuthorisedSubmitTester(
-            creation_tester,
-            test_response_cbk=(
-                AuthorisedSubmitTester.get_test_response_404_cbk(
-                    err_msg=(
-                        "Убедитесь, что при попытке создания комментария "
-                        "к несуществующему посту возвращается статус 404."
-                    )
+    def test_comment_create_by_unauth(self, client, post, comment_1_post):
+        comment_cnt = Comment.objects.count()
+
+        assert_msg = (
+            'Проверьте, что для неавторизованного пользователя POST-запрос '
+            f'к `{self.comments_url}` возвращает ответ со статусом 401.'
+        )
+        data = {'text': self.TEXT_FOR_COMMENT}
+        try:
+            response = client.post(
+                self.comments_url.format(post_id=post.id),
+                data=data
+            )
+        except ValueError as error:
+            raise AssertionError(
+                assert_msg + (
+                    '\nВ процессе выполнения запроса произошла ошибка: '
+                    f'{error}'
                 )
+            )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED, assert_msg
+        assert comment_cnt == Comment.objects.count(), (
+            'Проверьте, что POST-запрос неавторизованного пользователя, '
+            f'отправленный к `{self.comment_detail_url}`, не создаёт '
+            'комментарий.'
+        )
+
+    def test_comments_post_auth_with_valid_data(self, user_client, post,
+                                                user, another_user):
+        comments_count = Comment.objects.count()
+
+        assert_msg = (
+            'Проверьте, что POST-запрос с корректными данными от '
+            f'авторизованного пользователя к `{self.comments_url}` возвращает '
+            'ответ со статусом 201.'
+        )
+        data = {'text': self.TEXT_FOR_COMMENT}
+        try:
+            response = user_client.post(
+                self.comments_url.format(post_id=post.id),
+                data=data
+            )
+        except IntegrityError as error:
+            raise AssertionError(
+                assert_msg + (
+                    f' В процессе выполнения запроса произошла ошибка: {error}'
+                )
+            )
+        assert response.status_code == HTTPStatus.CREATED, assert_msg
+
+        test_data = response.json()
+        assert isinstance(test_data, dict), (
+            'Проверьте, что POST-запрос авторизованного пользователя к '
+            '`/api/v1/posts/{post.id}/comments/` возвращает ответ, '
+            'содержащий данные нового комментария в виде словаря.'
+        )
+        assert test_data.get('text') == data['text'], (
+            'Проверьте, что POST-запрос авторизованного пользователя к '
+            f'`{self.comments_url}` возвращает ответ, содержащий текст нового '
+            'комментария в неизменном виде.'
+        )
+        self.check_comment_data(
+            test_data,
+            f'POST-запросе к `{self.comments_url}`'
+        )
+
+        assert test_data.get('author') == user.username, (
+            'Проверьте, что при создании комментария через POST-запрос к '
+            f'`{self.comments_url}` авторизованный пользователь '
+            'получит ответ, в котором будет поле `author` с его `username`.'
+        )
+        assert comments_count + 1 == Comment.objects.count(), (
+            'Проверьте, что POST-запрос авторизованного пользователя к '
+            f'`{self.comments_url}` создаёт новый комментарий.'
+        )
+
+    def test_comments_auth_post_with_invalid_data(self, user_client, post):
+        comments_count = Comment.objects.count()
+
+        response = user_client.post(
+            self.comments_url.format(post_id=post.id),
+            data={}
+        )
+        assert response.status_code == HTTPStatus.BAD_REQUEST, (
+            'Проверьте, что POST-запрос с некорректными данными от '
+            f'авторизованного пользователя к `{self.comments_url}` возвращает '
+            'ответ со статусом 400.'
+        )
+        assert comments_count == Comment.objects.count(), (
+            'Проверьте, что при POST-запросе с некорректными данными к '
+            f'`{self.comments_url}` новый комментарий не создаётся.'
+        )
+
+    def test_comment_author_and_post_are_read_only(self, user_client, post):
+        response = user_client.post(
+            self.comments_url.format(post_id=post.id),
+            data={}
+        )
+        assert response.status_code == HTTPStatus.BAD_REQUEST, (
+            'Проверьте, что POST-запрос с некорректными данными от '
+            f'авторизованного пользователя к `{self.comments_url}` возвращает '
+            'ответ со статусом 400.'
+        )
+        data = set(response.json())
+        assert not {'author', 'post'}.intersection(data), (
+            f'Проверьте, что для эндпоинта `{self.comments_url}` для полей '
+            '`author` и `post` установлен свойство "Только для чтения".'
+        )
+
+    def test_comment_id_auth_get(self, user_client, post,
+                                 comment_1_post, user):
+        response = user_client.get(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            )
+        )
+        assert response.status_code == HTTPStatus.OK, (
+            'Проверьте, что GET-запрос авторизованного пользователя к '
+            f'`{self.comment_detail_url}` возвращает ответ со статусом 200.'
+        )
+
+        test_data = response.json()
+        assert test_data.get('text') == comment_1_post.text, (
+            'Проверьте, что для авторизованного пользователя GET-запрос к '
+            f'`{self.comment_detail_url}` возвращает ответ, содержащий текст '
+            'комментария.'
+        )
+        assert test_data.get('author') == user.username, (
+            'Проверьте, что для авторизованного пользователя GET-запрос к '
+            f'`{self.comment_detail_url}` возвращает ответ, содержащий '
+            '`username` автора комментария.'
+        )
+        assert test_data.get('post') == post.id, (
+            'Проверьте, что для авторизованного пользователя GET-запрос к '
+            f'{self.comment_detail_url}` возвращает ответ, содержащий `id` '
+            'поста.'
+        )
+
+    @pytest.mark.parametrize('http_method', ('put', 'patch'))
+    def test_comment_change_by_auth_with_valid_data(self,
+                                                    user_client,
+                                                    post,
+                                                    comment_1_post,
+                                                    comment_2_post,
+                                                    http_method):
+        request_func = getattr(user_client, http_method)
+        response = request_func(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
             ),
-        ),
-        assert_created=False,
-    )
+            data={'text': self.TEXT_FOR_COMMENT}
+        )
+        http_method = http_method.upper()
+        assert response.status_code == HTTPStatus.OK, (
+            f'Проверьте, что {http_method}-запрос, отправленный '
+            'авторизованным пользователем на эндпоинт '
+            f'`{self.comment_detail_url}` к собственному комментарию, '
+            'возвращает ответ со статусом 200.'
+        )
+
+        db_comment = Comment.objects.filter(id=comment_1_post.id).first()
+        assert db_comment, (
+            f'Проверьте, что {http_method}-запрос, отправленный '
+            'авторизованным пользователем на эндпоинт '
+            f'`{self.comment_detail_url}` к собственному комментарию, вернёт '
+            'ответ со статусом 200.'
+        )
+        assert db_comment.text == self.TEXT_FOR_COMMENT, (
+            f'Проверьте, что {http_method}-запрос, отправленный '
+            'авторизованным пользователем на эндпоинт '
+            f'`{self.comment_detail_url}` к собственному комментарию, вносит '
+            'изменения в комментарий.'
+        )
+        response_data = response.json()
+        self.check_comment_data(
+            response_data,
+            request_method_and_url=(
+                f'{http_method}-запросе к {self.comment_detail_url}'
+            ),
+            db_comment=db_comment
+        )
+
+    @pytest.mark.parametrize('http_method', ('put', 'patch'))
+    def test_comment_change_not_auth_with_valid_data(self,
+                                                     client,
+                                                     post,
+                                                     comment_1_post,
+                                                     http_method):
+        request_func = getattr(client, http_method)
+        response = request_func(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            ),
+            data={'text': self.TEXT_FOR_COMMENT}
+        )
+        http_method = http_method.upper()
+        assert response.status_code == HTTPStatus.UNAUTHORIZED, (
+            f'Проверьте, что для неавторизованного пользователя {http_method}'
+            f'-запрос к `{self.comment_detail_url}` возвращает ответ со '
+            'статусом 401.'
+        )
+        db_comment = Comment.objects.filter(id=comment_1_post.id).first()
+        assert db_comment.text != self.TEXT_FOR_COMMENT, (
+            f'Проверьте, что для неавторизованного пользователя {http_method}'
+            f'-запрос к `{self.comment_detail_url}` не вносит изменения в '
+            'комментарий.'
+        )
+
+    def test_comment_delete_by_author(self, user_client,
+                                      post, comment_1_post):
+        response = user_client.delete(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            )
+        )
+        assert response.status_code == HTTPStatus.NO_CONTENT, (
+            'Проверьте, что DELETE-запрос, отправленный авторизованным '
+            'пользователем к собственному комментарию на эндпоинт '
+            f'`{self.comment_detail_url}`, возвращает ответ со статусом 204.'
+        )
+
+        test_comment = Comment.objects.filter(id=post.id).first()
+        assert not test_comment, (
+            'Проверьте, что DELETE-запрос автора комментария к '
+            f'`{self.comment_detail_url}` удаляет комментарий.'
+        )
+
+    def test_comment_delete_by_not_author(self, user_client,
+                                          post, comment_2_post):
+        response = user_client.delete(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_2_post.id
+            )
+        )
+        assert response.status_code == HTTPStatus.FORBIDDEN, (
+            'Проверьте, что DELETE-запрос, отправленный авторизованным '
+            'пользователем к чужому комментарию на эндпоинт '
+            f'`{self.comment_detail_url}`, возвращает ответ со статусом 403.'
+        )
+        db_comment = Comment.objects.filter(id=comment_2_post.id).first()
+        assert db_comment, (
+            'Проверьте, что DELETE-запрос авторизованного пользователя  к '
+            f'чужому комментарию на эндпоинт `{self.comment_detail_url}` не '
+            'удаляет этот комментарий.'
+        )
+
+    def test_comment_delete_by_unauth(self, client, post, comment_1_post):
+        response = client.delete(
+            self.comment_detail_url.format(
+                post_id=post.id, comment_id=comment_1_post.id
+            )
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED, (
+            'Проверьте, что для неавторизованного пользователя DELETE-запрос '
+            f'к `{self.comment_detail_url}` возвращает ответ со статусом 401.'
+        )
+        db_comment = Comment.objects.filter(id=comment_1_post.id).first()
+        assert db_comment, (
+            'Проверьте, что для неавторизованного пользователя DELETE-запрос '
+            f'к `{self.comment_detail_url}` не удаляет комментарий.'
+        )

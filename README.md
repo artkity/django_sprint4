@@ -1,69 +1,56 @@
-# django_sprint4: Блогикум 
+# API Yatube
 
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue)](#)
-[![Django](https://img.shields.io/badge/Django-4.x-green)](#)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](#)
+REST API для социальной платформы Yatube. API позволяет получать публикации и
+группы, создавать и редактировать собственные публикации и комментарии, а
+также подписываться на авторов.
 
-Простой и удобный блог-движок, созданный в рамках учебного курса по Django. Позволяет пользователям создавать, редактировать и комментировать посты.
+## Установка
 
-## Стек технологий
+1. Создайте и активируйте виртуальное окружение:
 
-*   **Backend**: [Python 3.9+](https://www.python.org/), [Django 4.x](https://www.djangoproject.com/)
-*   **Frontend**: HTML, CSS, [Bootstrap 5](https://getbootstrap.com/)
-*   **База данных**: SQLite (по умолчанию) / PostgreSQL
+   ```bash
+   python -m venv venv
+   source venv/bin/activate
+   ```
 
-## Возможности
+   В Windows PowerShell используйте `venv\Scripts\Activate.ps1`.
+2. Установите зависимости:
 
-*   Создание и редактирование постов.
-*   Система комментариев к постам.
-*   Аутентификация и регистрация пользователей.
-*   Адаптивный дизайн на Bootstrap.
-*   Поиск и фильтрация по тегам/категориям (укажи здесь реальные функции твоего проекта).
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Перейдите в папку `yatube_api`, выполните миграции и запустите сервер:
 
-## Установка и запуск
+   ```bash
+   python manage.py migrate
+   python manage.py runserver
+   ```
 
-1.  **Клонируйте репозиторий:**
-    ```bash
-    git clone https://github.com/artkity/django_sprint4.git
-    cd django_sprint4
-    ```
+Документация API доступна по адресу `http://127.0.0.1:8000/redoc/`.
 
-2.  **Создайте и активируйте виртуальное окружение:**
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # Для Linux/macOS
-    # venv\Scripts\activate    # Для Windows
-    ```
+## Аутентификация
 
-3.  **Установите зависимости:**
-    ```bash
-    pip install -r requirements.txt
-    ```
+Получите JWT-токены запросом:
 
-4.  **Примените миграции базы данных:**
-    ```bash
-    python manage.py migrate
-    ```
+```http
+POST /api/v1/jwt/create/
+Content-Type: application/json
 
-5.  **Запустите сервер разработки:**
-    ```bash
-    python manage.py runserver
-    ```
+{"username": "username", "password": "password"}
+```
 
-6.  **Откройте в браузере:** `http://127.0.0.1:8000`
+Передавайте access-токен в заголовке:
 
-## О проекте
+```http
+Authorization: Bearer <access-token>
+```
 
-Этот проект был выполнен в рамках учебного курса [Название курса] в [Название школы, например, Яндекс.Практикум]. Основная цель — закрепить навыки разработки веб-приложений на Django, включая работу с моделями, представлениями, шаблонами и пользовательской аутентификацией.
+## Основные эндпоинты
 
-**Вариант задания:** [Укажи номер своего варианта или описание].
-
-## Планы по развитию (Roadmap)
-
-*   [ ] Добавить возможность загрузки аватаров для пользователей.
-*   [ ] Улучшить поиск по сайту.
-*   [ ] Написать больше тестов (сейчас покрытие ~X%).
-
-## Автор
-
-*   **Катерина (artkity)** — [GitHub профиль](https://github.com/artkity)
+| Метод | URL | Назначение |
+| --- | --- | --- |
+| GET | `/api/v1/posts/` | Список публикаций |
+| POST | `/api/v1/posts/` | Создание публикации |
+| GET | `/api/v1/groups/` | Список групп |
+| GET/POST | `/api/v1/posts/{post_id}/comments/` | Комментарии публикации |
+| GET/POST | `/api/v1/follow/` | Список подписок и новая подписка |
